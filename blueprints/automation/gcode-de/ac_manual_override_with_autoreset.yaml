@@ -11,6 +11,11 @@ blueprint:
     beendet, damit die Fenster-Sicherheitslogik der anderen Automation
     wieder greifen kann.
 
+    Wichtig: Trage bei "controlling_automations" ALLE Automationen ein, die
+    das Klimagerät steuern - z.B. sowohl die AHC-Automation als auch den
+    Lüfter-Blueprint (falls eingesetzt). Sonst hält dieser Blueprint die
+    eigenen Aktionen der anderen Automationen für manuelle Eingriffe.
+
     Benötigt genau EINEN zusätzlichen Helper: einen timer-Helfer pro Raum.
     Der Pausier-Schalter (z.B. Party-Modus) muss bereits existieren und von
     der zu pausierenden Automation ausgewertet werden.
@@ -22,14 +27,18 @@ blueprint:
         entity:
           domain: climate
 
-    controlling_automation:
-      name: Automation, die normalerweise das Klimagerät steuert
+    controlling_automations:
+      name: Automationen, die das Klimagerät normalerweise steuern
       description: >
-        Wird genutzt, um zu erkennen, ob eine Zustandsänderung am Klimagerät
-        von dieser Automation selbst stammt (= kein manueller Eingriff).
+        ALLE Automationen, die das Klimagerät selbst steuern (z.B. die
+        AHC-Automation UND der Lüfter-Blueprint). Änderungen am Klimagerät
+        kurz nach dem letzten Lauf EINER dieser Automationen gelten NICHT
+        als manueller Eingriff. Fehlt hier eine steuernde Automation, hält
+        dieser Blueprint ihre Aktionen versehentlich für manuelle Eingriffe.
       selector:
         entity:
           domain: automation
+          multiple: true
 
     detection_delay:
       name: Erkennungs-Puffer
@@ -96,6 +105,15 @@ trigger:
   - id: manual_change
     platform: state
     entity_id: !input climate_entity
+    attribute: temperature
+  - id: manual_change
+    platform: state
+    entity_id: !input climate_entity
+    attribute: hvac_mode
+  - id: manual_change
+    platform: state
+    entity_id: !input climate_entity
+    attribute: fan_mode
   - id: window_open
     platform: state
     entity_id: !input window_sensors
@@ -112,7 +130,7 @@ trigger:
 
 variables:
   climate_entity: !input climate_entity
-  controlling_automation: !input controlling_automation
+  controlling_automations: !input controlling_automations
   pause_entity: !input pause_entity
   override_timer: !input override_timer
   schedule_entity: !input schedule_entity
@@ -126,6 +144,16 @@ variables:
     {{ (max_duration.hours | default(0) | int) * 3600
        + (max_duration.minutes | default(0) | int) * 60
        + (max_duration.seconds | default(0) | int) }}
+  seconds_since_last_controlled_change: >
+    {% set timestamps = controlling_automations
+        | map('state_attr', 'last_triggered')
+        | select('ne', none)
+        | list %}
+    {% if timestamps | length > 0 %}
+      {{ (now() - (timestamps | map('as_datetime') | list | max)).total_seconds() }}
+    {% else %}
+      999999
+    {% endif %}
 
 action:
   - choose:
@@ -134,9 +162,7 @@ action:
           - condition: trigger
             id: manual_change
           - condition: template
-            value_template: >
-              {{ (now() - states[controlling_automation].attributes.last_triggered).total_seconds()
-                 > detection_delay_seconds }}
+            value_template: "{{ seconds_since_last_controlled_change > detection_delay_seconds }}"
         sequence:
           - variables:
               seconds_until_schedule: >

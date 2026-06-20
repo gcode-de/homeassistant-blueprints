@@ -139,6 +139,10 @@ max_exceeded: silent
 trigger:
   - platform: state
     entity_id: !input climate_entity
+    attribute: temperature
+  - platform: state
+    entity_id: !input climate_entity
+    attribute: current_temperature
   - platform: state
     entity_id: !input temperature_sensor
   - platform: time_pattern
