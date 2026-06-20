@@ -1,0 +1,187 @@
+blueprint:
+  name: Klima Manueller Override mit Auto-Reset
+  description: >
+    Erkennt manuelle Eingriffe direkt am Klimagerät (Fernbedienung, App,
+    Dashboard) und pausiert dadurch eine andere Automation (z.B. AHC) über
+    einen vorhandenen Pausier-Schalter (z.B. den Party-Modus-Boolean des
+    Raums). Der Override läuft nach max. Dauer ODER bis zum nächsten
+    Schedule-Event automatisch wieder ab - je nachdem, was früher eintritt.
+
+    Öffnet während des Overrides ein Fenster, wird der Override sofort
+    beendet, damit die Fenster-Sicherheitslogik der anderen Automation
+    wieder greifen kann.
+
+    Benötigt genau EINEN zusätzlichen Helper: einen timer-Helfer pro Raum.
+    Der Pausier-Schalter (z.B. Party-Modus) muss bereits existieren und von
+    der zu pausierenden Automation ausgewertet werden.
+  domain: automation
+  input:
+    climate_entity:
+      name: Klimagerät
+      selector:
+        entity:
+          domain: climate
+
+    controlling_automation:
+      name: Automation, die normalerweise das Klimagerät steuert
+      description: >
+        Wird genutzt, um zu erkennen, ob eine Zustandsänderung am Klimagerät
+        von dieser Automation selbst stammt (= kein manueller Eingriff).
+      selector:
+        entity:
+          domain: automation
+
+    detection_delay:
+      name: Erkennungs-Puffer
+      description: >
+        Änderungen am Klimagerät innerhalb dieser Zeit nach dem letzten Lauf
+        der steuernden Automation gelten NICHT als manueller Eingriff. Sollte
+        etwas größer sein als die Polling-Latenz deines Geräts/Integration.
+      default:
+        seconds: 15
+      selector:
+        duration:
+
+    pause_entity:
+      name: Pausier-Schalter
+      description: >
+        Z.B. der vorhandene Party-Modus-Boolean des Raums. Wird bei
+        erkanntem manuellem Eingriff eingeschaltet und nach Ablauf des
+        Overrides wieder ausgeschaltet.
+      selector:
+        entity:
+          domain: input_boolean
+
+    override_timer:
+      name: Timer-Helper für diesen Raum
+      description: Ein dediziertes timer-Helper-Entity, nur für diesen Override.
+      selector:
+        entity:
+          domain: timer
+
+    max_duration:
+      name: Maximale Override-Dauer
+      default:
+        hours: 2
+      selector:
+        duration:
+
+    schedule_entity:
+      name: Schedule-Entity (optional)
+      description: >
+        Falls gesetzt, endet der Override spätestens zum nächsten
+        Schedule-Wechsel (next_event-Attribut), falls das früher ist als
+        die maximale Dauer.
+      default: ""
+      selector:
+        entity:
+          domain: schedule
+
+    window_sensors:
+      name: Fenstersensoren
+      description: >
+        Öffnet eines dieser Fenster während des Overrides, wird der Override
+        sofort beendet (Sicherheit geht vor Komfort).
+      default: []
+      selector:
+        entity:
+          domain: binary_sensor
+          device_class: window
+          multiple: true
+
+mode: queued
+max: 10
+
+trigger:
+  - id: manual_change
+    platform: state
+    entity_id: !input climate_entity
+  - id: window_open
+    platform: state
+    entity_id: !input window_sensors
+    to: "on"
+  - id: timer_finished
+    platform: event
+    event_type: timer.finished
+    event_data:
+      entity_id: !input override_timer
+  - id: pause_turned_off_externally
+    platform: state
+    entity_id: !input pause_entity
+    to: "off"
+
+variables:
+  climate_entity: !input climate_entity
+  controlling_automation: !input controlling_automation
+  pause_entity: !input pause_entity
+  override_timer: !input override_timer
+  schedule_entity: !input schedule_entity
+  detection_delay: !input detection_delay
+  max_duration: !input max_duration
+  detection_delay_seconds: >
+    {{ (detection_delay.hours | default(0) | int) * 3600
+       + (detection_delay.minutes | default(0) | int) * 60
+       + (detection_delay.seconds | default(0) | int) }}
+  max_duration_seconds: >
+    {{ (max_duration.hours | default(0) | int) * 3600
+       + (max_duration.minutes | default(0) | int) * 60
+       + (max_duration.seconds | default(0) | int) }}
+
+action:
+  - choose:
+      # Fall 1: Mögliche manuelle Änderung am Gerät erkannt
+      - conditions:
+          - condition: trigger
+            id: manual_change
+          - condition: template
+            value_template: >
+              {{ (now() - states[controlling_automation].attributes.last_triggered).total_seconds()
+                 > detection_delay_seconds }}
+        sequence:
+          - variables:
+              seconds_until_schedule: >
+                {% if schedule_entity != '' and state_attr(schedule_entity, 'next_event') %}
+                  {{ (state_attr(schedule_entity, 'next_event') - now()).total_seconds() }}
+                {% else %}
+                  {{ max_duration_seconds }}
+                {% endif %}
+              effective_duration: >
+                {{ [max_duration_seconds, seconds_until_schedule] | min | max(0) }}
+          - service: input_boolean.turn_on
+            target:
+              entity_id: !input pause_entity
+          - service: timer.start
+            target:
+              entity_id: !input override_timer
+            data:
+              duration: "{{ effective_duration | int }}"
+
+      # Fall 2: Fenster geht auf -> Override sofort beenden, Sicherheit vor Komfort
+      - conditions:
+          - condition: trigger
+            id: window_open
+        sequence:
+          - service: timer.cancel
+            target:
+              entity_id: !input override_timer
+          - service: input_boolean.turn_off
+            target:
+              entity_id: !input pause_entity
+
+      # Fall 3: Timer abgelaufen -> Override normal beenden
+      - conditions:
+          - condition: trigger
+            id: timer_finished
+        sequence:
+          - service: input_boolean.turn_off
+            target:
+              entity_id: !input pause_entity
+
+      # Fall 4: Pausier-Schalter wurde anderweitig ausgeschaltet -> Timer aufräumen
+      - conditions:
+          - condition: trigger
+            id: pause_turned_off_externally
+        sequence:
+          - service: timer.cancel
+            target:
+              entity_id: !input override_timer

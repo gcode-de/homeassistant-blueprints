@@ -1,0 +1,220 @@
+blueprint:
+  name: AC Lüftergeschwindigkeit nach Temperaturdifferenz (granular %)
+  description: >
+    Steuert die Lüfterdrehzahl einer Klimaanlage stufenlos (1-100%) über ein
+    number-Entity, abhängig davon, wie weit die Raumtemperatur von der
+    Zieltemperatur entfernt ist. Lineare Interpolation zwischen einem
+    Minimal- und Maximalwert, mit Hysterese und Mindestabstand zwischen
+    Änderungen. Läuft ohne zusätzliche Helper-Entities.
+
+    Funktioniert unabhängig von AHC / der Panhans-Automation und kann in
+    jedem Raum verwendet werden, dessen Klimaanlagen-Integration ein
+    eigenes number-Entity für die Lüfterdrehzahl bereitstellt (z.B. Midea
+    PortaSplit).
+
+    Hinweis Midea PortaSplit: Beim Setzen des number-Entity springt das
+    fan_mode-Attribut des Climate-Entity automatisch auf "custom" - das ist
+    erwartetes Verhalten der Integration und kein Fehler. Ein zusätzlicher
+    climate.set_fan_mode-Call ist nicht nötig.
+  domain: automation
+  input:
+    climate_entity:
+      name: Klimagerät
+      description: Nur zur Bestimmung von Zieltemperatur und current_temperature.
+      selector:
+        entity:
+          domain: climate
+
+    speed_entity:
+      name: Lüfterdrehzahl-Entity
+      description: Das number-Entity, das die Drehzahl in % entgegennimmt.
+      selector:
+        entity:
+          domain: number
+
+    temperature_sensor:
+      name: Externer Raumtemperatursensor (optional)
+      description: >
+        Falls leer, wird das current_temperature-Attribut des Climate-Entity
+        verwendet.
+      default: ""
+      selector:
+        entity:
+          domain: sensor
+          device_class: temperature
+
+    min_percent:
+      name: Minimale Drehzahl (Silent-Floor)
+      description: Wird verwendet, wenn die Differenz <= diff_at_min ist.
+      default: 5
+      selector:
+        number:
+          min: 0
+          max: 100
+          step: 1
+          unit_of_measurement: "%"
+
+    max_percent:
+      name: Maximale Drehzahl
+      description: Wird verwendet, wenn die Differenz >= diff_at_max ist.
+      default: 100
+      selector:
+        number:
+          min: 0
+          max: 100
+          step: 1
+          unit_of_measurement: "%"
+
+    diff_at_min:
+      name: Temperaturdifferenz für Minimal-Drehzahl
+      default: 0.2
+      selector:
+        number:
+          min: 0
+          max: 5
+          step: 0.1
+          unit_of_measurement: "°C"
+
+    diff_at_max:
+      name: Temperaturdifferenz für Maximal-Drehzahl
+      default: 2.0
+      selector:
+        number:
+          min: 0.1
+          max: 10
+          step: 0.1
+          unit_of_measurement: "°C"
+
+    hysteresis_percent:
+      name: Hysterese (Prozentpunkte)
+      description: >
+        Eine Änderung wird erst übernommen, wenn die berechnete Soll-Drehzahl
+        sich um mindestens diesen Wert vom aktuellen Wert unterscheidet.
+        Verhindert ständiges Mikro-Nachregeln.
+      default: 5
+      selector:
+        number:
+          min: 0
+          max: 50
+          step: 1
+          unit_of_measurement: "%"
+
+    min_change_interval:
+      name: Mindestabstand zwischen Änderungen
+      default:
+        minutes: 2
+      selector:
+        duration:
+
+    night_max_percent:
+      name: Maximale Drehzahl nachts (optional)
+      description: Leer lassen = keine Begrenzung.
+      default: ""
+      selector:
+        text:
+
+    night_time_start:
+      name: Nachtmodus Start
+      default: "22:00:00"
+      selector:
+        time:
+
+    night_time_end:
+      name: Nachtmodus Ende
+      default: "07:00:00"
+      selector:
+        time:
+
+    pause_entity:
+      name: Pausier-Schalter (optional)
+      description: Z.B. der Party-Modus-Boolean des Raums.
+      default: ""
+      selector:
+        entity:
+          domain: input_boolean
+
+mode: single
+max_exceeded: silent
+
+trigger:
+  - platform: state
+    entity_id: !input climate_entity
+  - platform: state
+    entity_id: !input temperature_sensor
+  - platform: time_pattern
+    minutes: "/3"
+
+variables:
+  climate_entity: !input climate_entity
+  speed_entity: !input speed_entity
+  temperature_sensor: !input temperature_sensor
+  min_percent: !input min_percent
+  max_percent: !input max_percent
+  diff_at_min: !input diff_at_min
+  diff_at_max: !input diff_at_max
+  hysteresis_percent: !input hysteresis_percent
+  night_max_percent: !input night_max_percent
+  night_time_start: !input night_time_start
+  night_time_end: !input night_time_end
+  pause_entity: !input pause_entity
+  min_change_interval: !input min_change_interval
+  min_interval_seconds: >
+    {{ (min_change_interval.hours | default(0) | int) * 3600
+       + (min_change_interval.minutes | default(0) | int) * 60
+       + (min_change_interval.seconds | default(0) | int) }}
+
+condition:
+  - condition: template
+    value_template: "{{ pause_entity == '' or not is_state(pause_entity, 'on') }}"
+  - condition: template
+    value_template: "{{ not is_state(climate_entity, 'off') }}"
+  - condition: template
+    value_template: "{{ state_attr(climate_entity, 'temperature') is not none }}"
+  - condition: template
+    value_template: "{{ states(speed_entity) not in ['unknown', 'unavailable'] }}"
+
+action:
+  - variables:
+      target_temp: "{{ state_attr(climate_entity, 'temperature') | float(0) }}"
+      room_temp: >
+        {% if temperature_sensor != '' %}
+          {{ states(temperature_sensor) | float(0) }}
+        {% else %}
+          {{ state_attr(climate_entity, 'current_temperature') | float(0) }}
+        {% endif %}
+      diff: "{{ (room_temp - target_temp) | abs }}"
+      current_percent: "{{ states(speed_entity) | float(0) }}"
+      seconds_since_last_change: >
+        {{ (now() - states[speed_entity].last_updated).total_seconds() }}
+      is_night: >
+        {% set now_t = now().strftime('%H:%M:%S') %}
+        {% if night_time_start < night_time_end %}
+          {{ night_time_start <= now_t < night_time_end }}
+        {% else %}
+          {{ now_t >= night_time_start or now_t < night_time_end }}
+        {% endif %}
+      ratio: >
+        {% if diff_at_max == diff_at_min %}
+          {{ 1 if diff >= diff_at_max else 0 }}
+        {% else %}
+          {{ ((diff - diff_at_min) / (diff_at_max - diff_at_min)) | float
+             | max(0) | min(1) }}
+        {% endif %}
+      raw_desired_percent: "{{ (min_percent + ratio * (max_percent - min_percent)) | round(0) }}"
+      desired_percent: >
+        {% if is_night and night_max_percent != '' %}
+          {{ [raw_desired_percent, night_max_percent | float] | min }}
+        {% else %}
+          {{ raw_desired_percent }}
+        {% endif %}
+  - if:
+      - condition: template
+        value_template: >
+          {{ (desired_percent - current_percent) | abs >= hysteresis_percent
+             and seconds_since_last_change >= min_interval_seconds }}
+    then:
+      - service: number.set_value
+        target:
+          entity_id: !input speed_entity
+        data:
+          value: "{{ desired_percent | int }}"
